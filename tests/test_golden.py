@@ -17,7 +17,7 @@ def mask_volatile(obj):
     if isinstance(obj, dict):
         masked = {}
         for k, v in obj.items():
-            if k in ("schemaVersion", "requestId", "id", "trans_id", "doc_id", "created_date", "doc_date", "date"):
+            if k in ("schemaVersion", "requestId", "id", "trans_id", "doc_id", "created_date", "doc_date", "date", "default"):
                 masked[k] = "MASKED"
             else:
                 masked[k] = mask_volatile(v)

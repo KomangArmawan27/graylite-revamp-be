@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     CONFIG_CACHE_TTL_SEC: int = 60
     ENABLE_WRITES: bool = False
     ENABLE_DELETE: bool = False
+    ENABLE_FLOW_TRANSITIONS: bool = False
+    TRUSTED_PROXY: bool = False
     EDIT_LOCK_FIELD: str = "docflow_seq"
     EDIT_LOCK_VALUE: int = 0
 

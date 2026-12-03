@@ -42,6 +42,11 @@ class NotFound(AppError):
         super().__init__(404, "not_found", message, details)
 
 
+class FlowNotSupported(AppError):
+    def __init__(self, message: str = "Flow not supported", details: list[dict[str, Any]] | None = None):
+        super().__init__(404, "flow_not_supported", message, details)
+
+
 class WrongScreenType(AppError):
     def __init__(self, message: str = "Wrong screen type", details: list[dict[str, Any]] | None = None):
         super().__init__(404, "wrong_screen_type", message, details)
@@ -52,6 +57,11 @@ class SchemaStale(AppError):
         super().__init__(409, "schema_stale", message, details)
 
 
+class StaleState(AppError):
+    def __init__(self, message: str = "Stale state", details: list[dict[str, Any]] | None = None):
+        super().__init__(409, "stale_state", message, details)
+
+
 class Conflict(AppError):
     def __init__(self, message: str = "Conflict error", details: list[dict[str, Any]] | None = None):
         super().__init__(409, "conflict", message, details)
@@ -60,6 +70,26 @@ class Conflict(AppError):
 class ValidationFailed(AppError):
     def __init__(self, message: str = "Validation failed", details: list[dict[str, Any]] | None = None):
         super().__init__(422, "validation_failed", message, details)
+
+
+class InvalidState(AppError):
+    def __init__(self, message: str = "Invalid state", details: list[dict[str, Any]] | None = None):
+        super().__init__(422, "invalid_state", message, details)
+
+
+class TransitionNotAllowed(AppError):
+    def __init__(self, message: str = "Transition not allowed", details: list[dict[str, Any]] | None = None):
+        super().__init__(403, "transition_not_allowed", message, details)
+
+
+class RoleNotAllowed(AppError):
+    def __init__(self, message: str = "Role not allowed", details: list[dict[str, Any]] | None = None):
+        super().__init__(403, "role_not_allowed", message, details)
+
+
+class WritesDisabled(AppError):
+    def __init__(self, message: str = "Writes are disabled", details: list[dict[str, Any]] | None = None):
+        super().__init__(403, "writes_disabled", message, details)
 
 
 class InvalidSort(AppError):
