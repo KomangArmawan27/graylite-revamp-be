@@ -448,16 +448,20 @@ class MetaService:
                 is_readonly = bool(f_def.get("col_readonly"))
                 uitype = (f_def.get("col_uitype") or "").strip().lower()
                 is_formula = (uitype == "formula")
+                is_update = bool(f_def.get("col_update"))
                 
-                if is_readonly and not is_formula:
-                    logger.debug(f"Dropped client-supplied readonly field {k} for form {hdr_id}")
+                if (is_readonly and not is_formula) or not is_update:
+                    logger.debug(f"Dropped client-supplied non-updatable or readonly field {k} for form {hdr_id}")
+                    continue
+            else:
+                if field_defs:
                     continue
             
             processed[k] = v
 
         if is_create:
             for col_name, f_def in field_defs.items():
-                if col_name not in processed:
+                if col_name not in processed and bool(f_def.get("col_update")):
                     is_readonly = bool(f_def.get("col_readonly"))
                     uitype = (f_def.get("col_uitype") or "").strip().lower()
                     is_formula = (uitype == "formula")

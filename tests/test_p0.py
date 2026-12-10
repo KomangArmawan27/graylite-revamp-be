@@ -107,3 +107,70 @@ def test_create_record_success_scenario(client):
     settings.ENABLE_WRITES = False
 
 
+def test_update_record_with_grids(client):
+    settings.ENABLE_WRITES = True
+
+    from unittest.mock import MagicMock, patch
+    from app.core.db import get_db_write
+
+    mock_session = MagicMock()
+    # First execute: lock check returns row
+    # Second execute: update header
+    # Third: delete grid row 2
+    # Fourth: update grid row 1
+    # Fifth: insert new grid row 3
+    mock_lock_result = MagicMock()
+    mock_lock_result.mappings.return_value.first.return_value = {"docflow_seq": 0}
+    mock_session.execute.return_value = mock_lock_result
+
+    app.dependency_overrides[get_db_write] = lambda: mock_session
+
+    with patch("app.modules.form.router.meta_service.get_form_meta", return_value={"schemaVersion": "18dbdf28", "idField": "doc_id", "grids": {"132": {}}}), \
+         patch("app.modules.form.router.meta_service.get_screen") as mock_get_screen, \
+         patch("app.modules.form.router.meta_service.repo.get_grid_columns", return_value=[
+             {"col_name": "trans_id", "col_key": 1, "col_update": False},
+             {"col_name": "doc_id", "col_key": 2, "col_update": False},
+             {"col_name": "trans_idx", "col_key": 3, "col_update": False},
+             {"col_name": "trans_qty", "col_update": True},
+             {"col_name": "item_id", "col_update": True}
+         ]), \
+         patch("app.modules.form.router.meta_service.process_header_save", return_value={"doc_remark": "Updated remark"}), \
+         patch("app.modules.form.router.get_form_record", return_value={
+             "header": {"doc_id": 222, "doc_remark": "Updated remark"},
+             "grids": {"132": {"rows": [{"trans_id": 1, "trans_qty": 5}, {"trans_id": 3, "trans_qty": 2}]}},
+             "schemaVersion": "18dbdf28"
+         }):
+
+        mock_get_screen.side_effect = lambda db, h_id: (
+            {"hdr_basetable": "[Sales].[Order]", "hdr_level": "Admin", "hdr_id": 129} if h_id == 129
+            else {"hdr_basetable": "[Sales].[Order.Detail]", "hdr_addremove": 1, "hdr_id": 132}
+        )
+
+        response = client.put(
+            "/v1/forms/129/records/222",
+            json={
+                "schemaVersion": "18dbdf28",
+                "header": {
+                    "doc_remark": "Updated remark"
+                },
+                "grids": {
+                    "132": {
+                        "deleted": [2],
+                        "rows": [
+                            {"trans_id": 1, "trans_qty": 5, "item_id": 10}, # update existing row 1
+                            {"trans_id": 0, "trans_qty": 2, "item_id": 20}  # insert new row
+                        ]
+                    }
+                }
+            }
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["header"]["doc_remark"] == "Updated remark"
+        assert len(data["grids"]["132"]["rows"]) == 2
+
+    app.dependency_overrides.clear()
+    settings.ENABLE_WRITES = False
+
+
+

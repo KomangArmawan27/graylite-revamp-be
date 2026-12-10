@@ -165,11 +165,11 @@ def create_form_record(
                 grid_cols = meta_service.repo.get_grid_columns(db, g_hdr_id)
                 parent_field = "doc_id"
                 row_number_field = "trans_idx"
-                allowed_cols = set()
+                update_cols = set()
                 for gc in grid_cols:
                     col_name = gc.get("col_name")
-                    if col_name:
-                        allowed_cols.add(col_name.lower())
+                    if col_name and bool(gc.get("col_update")):
+                        update_cols.add(col_name.lower())
                     if gc.get("col_key") == 2:
                         parent_field = col_name
                     elif gc.get("col_key") == 3:
@@ -182,7 +182,7 @@ def create_form_record(
                         row_dict[row_number_field] = r_data.get(row_number_field, idx)
 
                     for rk, rv in r_data.items():
-                        if rk.lower() in allowed_cols and rk.lower() not in (parent_field.lower(), row_number_field.lower() if row_number_field else ""):
+                        if rk.lower() in update_cols and rk.lower() not in (parent_field.lower(), row_number_field.lower() if row_number_field else ""):
                             row_dict[rk] = rv
 
                     g_cols = list(row_dict.keys())
@@ -245,14 +245,91 @@ def update_form_record(
         if lock_field in lock_row and lock_row[lock_field] != lock_val:
             raise AppError(status_code=409, code="conflict", message="Document already in flow (locked)")
 
-        if not header_data:
+        grids_payload = payload.get("grids", {})
+        if not header_data and not grids_payload:
             return get_form_record(hdrId, recordId, db, user)
 
-        set_clauses = ", ".join([f"[{k}] = :{k}" for k in header_data.keys()])
-        update_data = {**header_data, "id": recordId}
-        update_sql = f"UPDATE {base_table} SET {set_clauses} WHERE [{pk_field}] = :id"
-        
-        db.execute(text(update_sql), update_data)
+        if header_data:
+            set_clauses = ", ".join([f"[{k}] = :{k}" for k in header_data.keys()])
+            update_data = {**header_data, "id": recordId}
+            update_sql = f"UPDATE {base_table} SET {set_clauses} WHERE [{pk_field}] = :id"
+            db.execute(text(update_sql), update_data)
+
+        for g_id_str, g_content in grids_payload.items():
+            try:
+                g_hdr_id = int(g_id_str)
+                grid_screen = meta_service.get_screen(db, g_hdr_id)
+                grid_base_table = grid_screen.get("hdr_basetable")
+                if not grid_base_table:
+                    continue
+
+                grid_addremove = bool(grid_screen.get("hdr_addremove", 1))
+
+                grid_cols = meta_service.repo.get_grid_columns(db, g_hdr_id)
+                parent_field = "doc_id"
+                row_number_field = "trans_idx"
+                row_key = "trans_id"
+                update_cols = set()
+                for gc in grid_cols:
+                    col_name = gc.get("col_name")
+                    if col_name and bool(gc.get("col_update")):
+                        update_cols.add(col_name.lower())
+                    if gc.get("col_key") == 1:
+                        row_key = col_name
+                    elif gc.get("col_key") == 2:
+                        parent_field = col_name
+                    elif gc.get("col_key") == 3:
+                        row_number_field = col_name
+
+                deleted_ids = g_content.get("deleted", [])
+                if deleted_ids:
+                    if not grid_addremove:
+                        raise AppError(status_code=403, code="forbidden", message=f"Grid {g_id_str} add/remove is disabled")
+                    for del_id in deleted_ids:
+                        del_sql = f"DELETE FROM {grid_base_table} WHERE [{row_key}] = :del_id AND [{parent_field}] = :recordId"
+                        db.execute(text(del_sql), {"del_id": del_id, "recordId": recordId})
+
+                rows = g_content.get("rows", [])
+                for idx, r_data in enumerate(rows, start=1):
+                    r_id = r_data.get(row_key)
+                    is_new = not r_id or str(r_id) in ("0", "None", "")
+
+                    if is_new:
+                        if not grid_addremove:
+                            raise AppError(status_code=403, code="forbidden", message=f"Grid {g_id_str} add/remove is disabled")
+                        row_dict = {parent_field: recordId}
+                        if row_number_field:
+                            row_dict[row_number_field] = r_data.get(row_number_field, idx)
+
+                        for rk, rv in r_data.items():
+                            if rk.lower() in update_cols and rk.lower() not in (parent_field.lower(), row_key.lower(), row_number_field.lower() if row_number_field else ""):
+                                row_dict[rk] = rv
+
+                        g_cols = list(row_dict.keys())
+                        if g_cols:
+                            g_col_names = ", ".join([f"[{c}]" for c in g_cols])
+                            g_placeholders = ", ".join([f":{c}" for c in g_cols])
+                            grid_insert_sql = f"INSERT INTO {grid_base_table} ({g_col_names}) VALUES ({g_placeholders})"
+                            db.execute(text(grid_insert_sql), row_dict)
+                    else:
+                        row_dict = {}
+                        if row_number_field:
+                            row_dict[row_number_field] = r_data.get(row_number_field, idx)
+
+                        for rk, rv in r_data.items():
+                            if rk.lower() in update_cols and rk.lower() not in (parent_field.lower(), row_key.lower(), row_number_field.lower() if row_number_field else ""):
+                                row_dict[rk] = rv
+
+                        if row_dict:
+                            set_clauses = ", ".join([f"[{k}] = :{k}" for k in row_dict.keys()])
+                            update_row_data = {**row_dict, "r_id": r_id, "recordId": recordId}
+                            grid_update_sql = f"UPDATE {grid_base_table} SET {set_clauses} WHERE [{row_key}] = :r_id AND [{parent_field}] = :recordId"
+                            db.execute(text(grid_update_sql), update_row_data)
+            except AppError:
+                raise
+            except Exception as ex:
+                raise ValueError(f"Grid {g_id_str} update error: {ex}")
+
         db.commit()
         return get_form_record(hdrId, recordId, db, user)
     except AppError:
