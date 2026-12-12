@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.core.errors import register_error_handlers
 from app.core.logging import RequestLoggingMiddleware
-from app.modules import admin, auth, browser, command, flow, form, grid, health, menu, meta, picker
+from app.modules import admin, auth, browser, command, flow, form, grid, health, menu, meta, navigation, picker
 
 logger = logging.getLogger("erp-api")
 
@@ -40,6 +40,7 @@ register_error_handlers(app)
 app.include_router(health.router)
 app.include_router(auth.router, prefix="/v1")
 app.include_router(menu.router, prefix="/v1")
+app.include_router(navigation.router, prefix="/v1")
 app.include_router(meta.router, prefix="/v1")
 app.include_router(browser.router, prefix="/v1")
 app.include_router(form.router, prefix="/v1")

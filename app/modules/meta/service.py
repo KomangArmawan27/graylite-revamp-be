@@ -141,6 +141,29 @@ class MetaService:
                 return s.get("hdr_id")
         return None
 
+    def resolve_screens(self, db: Session, codes: set[str]) -> dict[str, dict[str, Any] | None]:
+        screens = self.list_screens(db)
+        screen_map = {}
+        for s in screens:
+            code = (s.get("hdr_code") or "").strip()
+            if code and code.lower() not in screen_map:
+                screen_map[code.lower()] = {
+                    "hdr_id": s.get("hdr_id"),
+                    "hdr_type": (s.get("hdr_type") or "").strip().lower(),
+                    "hdr_level": s.get("hdr_level"),
+                    "detail_hdr_id": s.get("detail_hdr_id"),
+                }
+        result = {}
+        for c in codes:
+            c_trim = c.strip()
+            c_key = c_trim.lower()
+            if c_key in screen_map:
+                result[c_trim] = screen_map[c_key]
+            else:
+                result[c_trim] = None
+                logger.warning(f"Unknown screen code in menu resolution: {c_trim}")
+        return result
+
     def can_add(self, db: Session, hdr_id: int, user_roles: list[str]) -> bool:
         header = self.get_screen(db, hdr_id)
         hdr_type = (header.get("hdr_type") or "").upper()

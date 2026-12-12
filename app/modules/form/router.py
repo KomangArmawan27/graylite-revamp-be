@@ -52,14 +52,22 @@ def get_new_form(hdrId: int, db: Session = Depends(get_db), user: dict = Depends
 def get_form_record(hdrId: int, recordId: Any, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
     meta = meta_service.get_form_meta(db, hdrId, user.get("roles", []), user=user)
     header = meta_service.get_screen(db, hdrId)
-    base_table = header.get("hdr_basetable") or header.get("hdr_expr")
+    hdr_expr = (header.get("hdr_expr") or "").strip()
+    base_table = header.get("hdr_basetable") or hdr_expr
     if not base_table:
         raise AppError(status_code=404, code="not_found", message="Base table not defined")
 
-    if not base_table.lower().startswith("select"):
-        query = f"SELECT * FROM {base_table} WHERE [{meta.get('idField', 'id')}] = :id"
+    id_field = meta.get("idField", "id")
+    if hdr_expr:
+        if not hdr_expr.lower().startswith("select"):
+            query = f"SELECT * FROM {hdr_expr} WHERE [{id_field}] = :id"
+        else:
+            query = f"SELECT * FROM ({hdr_expr}) x WHERE x.[{id_field}] = :id"
     else:
-        query = f"SELECT * FROM ({base_table}) x WHERE x.[{meta.get('idField', 'id')}] = :id"
+        if not base_table.lower().startswith("select"):
+            query = f"SELECT * FROM {base_table} WHERE [{id_field}] = :id"
+        else:
+            query = f"SELECT * FROM ({base_table}) x WHERE x.[{id_field}] = :id"
 
     header_row = db.execute(text(query), {"id": recordId}).mappings().first()
     if not header_row:
