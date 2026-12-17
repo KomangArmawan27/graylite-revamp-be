@@ -1,13 +1,20 @@
+import re
 from typing import Any
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.core.db import get_db
-from app.core.deps import get_current_user
-from app.modules.meta.service import clear_meta_cache, MetaService
+from app.core.cache import clear_all_caches
+from app.core.db import engine, engine_write, get_db
+from app.core.deps import require_roles
+from app.core.metrics import metrics
+from app.modules.flow.repository import clear_flow_states_cache
+from app.modules.meta.service import MetaService, clear_meta_cache
 from app.modules.navigation.repository import NavigationRepository, clear_navigation_cache
 from app.shared.catalog import clear_catalog_cache
+
+_TVF_FROM_RE = re.compile(r"\bFROM\s+(\[?[\w.]+\]?\.\[?[\w.]+\]?)\s*\(", re.IGNORECASE)
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 meta_service = MetaService()
@@ -121,14 +128,66 @@ def lint_control_objects(db: Session) -> list[dict[str, Any]]:
 
     return reports
 
+def lint_multi_statement_tvfs(db: Session) -> list[dict[str, Any]]:
+    """Warn when browser expressions reference multi-statement table-valued functions (type='TF')."""
+    reports: list[dict[str, Any]] = []
+    try:
+        rows = db.execute(
+            text("SELECT hdr_id, hdr_code, hdr_expr FROM [System].[Form.Headers] WHERE UPPER(hdr_type) = 'BROWSER'")
+        ).mappings().all()
+    except Exception:  # noqa: BLE001
+        return reports
+
+    referenced: dict[str, list[tuple[int, str]]] = {}
+    for row in rows:
+        expr = row.get("hdr_expr") or ""
+        for match in _TVF_FROM_RE.finditer(expr):
+            obj_name = match.group(1).strip()
+            referenced.setdefault(obj_name, []).append((row.get("hdr_id"), (row.get("hdr_code") or "").strip()))
+
+    for obj_name, screens in referenced.items():
+        try:
+            obj_type = db.execute(
+                text("SELECT type FROM sys.objects WHERE object_id = OBJECT_ID(:name)"),
+                {"name": obj_name},
+            ).scalar()
+            if obj_type and str(obj_type).strip().upper() == "TF":
+                screen_list = ", ".join(f"{code}({hid})" for hid, code in screens[:5])
+                reports.append({
+                    "level": "warning",
+                    "message": f"Multi-statement TVF {obj_name} (type=TF) referenced by browser(s): {screen_list}",
+                })
+        except Exception:  # noqa: BLE001
+            continue
+
+    return reports
+
+
 @router.get("/lint")
-def lint_config(hdrId: int | None = None, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
-    reports = lint_control_objects(db)
+def lint_config(
+    hdrId: int | None = None,
+    db: Session = Depends(get_db),  # noqa: B008
+    user: dict = Depends(require_roles("Admin")),  # noqa: B008
+):
+    reports = lint_control_objects(db) + lint_multi_statement_tvfs(db)
     return {"reports": reports}
 
+
+@router.get("/metrics")
+def get_metrics(user: dict = Depends(require_roles("Admin"))):  # noqa: B008
+    data = metrics.snapshot()
+    data["pools"] = {
+        "read": engine.pool.status(),
+        "write": engine_write.pool.status(),
+    }
+    return data
+
+
 @router.post("/cache/refresh")
-def refresh_cache(user: dict = Depends(get_current_user)):
+def refresh_cache(user: dict = Depends(require_roles("Admin"))):  # noqa: B008
     clear_catalog_cache()
     clear_meta_cache()
     clear_navigation_cache()
-    return {"ok": True, "message": "Cache cleared"}
+    clear_flow_states_cache()
+    cleared_count = clear_all_caches()
+    return {"ok": True, "message": "Cache cleared", "cachesCleared": cleared_count}

@@ -2,11 +2,25 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 
 from app.core.config import settings
 from app.core.errors import register_error_handlers
 from app.core.logging import RequestLoggingMiddleware
-from app.modules import admin, auth, browser, command, flow, form, grid, health, menu, meta, navigation, picker
+from app.modules import (
+    admin,
+    auth,
+    browser,
+    command,
+    flow,
+    form,
+    grid,
+    health,
+    menu,
+    meta,
+    navigation,
+    picker,
+)
 
 logger = logging.getLogger("erp-api")
 
@@ -33,6 +47,7 @@ if origins:
         allow_headers=["*"],
     )
 
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(RequestLoggingMiddleware)
 register_error_handlers(app)
 

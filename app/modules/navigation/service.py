@@ -124,10 +124,10 @@ class NavigationService:
             obj_visible_str = r.get("object_visible")
             own_visible = allowed(obj_visible_str, user_roles)
 
-            # Screen-level visibility check if resolved screen exists
+            # Screen-level visibility check if resolved screen exists (fail closed on empty hdr_level)
             screen_ref = resolved_screens.get(command) if command else None
             screen_visible = True
-            if screen_ref and screen_ref.get("hdr_level"):
+            if screen_ref:
                 screen_visible = allowed(screen_ref.get("hdr_level"), user_roles)
 
             node_visible = ancestor_visible and own_visible and screen_visible

@@ -62,6 +62,16 @@ class StateItem(BaseModel):
     idx: int
 
 
+class TransitionOption(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    to: int
+    label: str
+    color: str | None = None
+    confirm: str | None = None
+    locks_document: bool = Field(False, alias="locksDocument")
+
+
 class HistoryItem(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -83,7 +93,7 @@ class FlowResponse(BaseModel):
     current: CurrentState
     states: list[StateItem]
     transitions_known: bool = Field(..., alias="transitionsKnown")
-    transitions: list[Any]
+    transitions: list[TransitionOption]
     history: list[HistoryItem]
 
 

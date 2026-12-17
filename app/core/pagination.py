@@ -76,11 +76,14 @@ def resolve_sort(
     row_key: str | None,
 ) -> list[tuple[str, str]]:
     """
-    Resolves sort parameter into a list of (column_name, direction) tuples.
+    Resolves sort parameter into a list of (canonical_column_name, direction) tuples.
+    Matches column names case-insensitively while preserving canonical DB casing.
     Appends row_key as final tie-breaker if not already present.
-    Raises ValueError / InvalidSort if unknown column or too many columns.
+    Raises InvalidSort if unknown column or too many columns.
     """
     from app.core.errors import InvalidSort
+
+    canonical_map = {c.lower(): c for c in known_columns if c}
 
     parsed: list[tuple[str, str]] = []
     if sort_param:
@@ -93,18 +96,21 @@ def resolve_sort(
             direction = sub[1].strip().lower() if len(sub) > 1 else "asc"
             if direction not in ("asc", "desc"):
                 direction = "asc"
-            if col not in known_columns:
+            canonical_col = canonical_map.get(col.lower())
+            if not canonical_col:
                 raise InvalidSort(f"Sort column '{col}' is not allowed")
-            parsed.append((col, direction))
+            parsed.append((canonical_col, direction))
     else:
-        parsed = list(default_order)
+        for col, direction in default_order:
+            canonical_col = canonical_map.get(col.lower(), col)
+            parsed.append((canonical_col, direction))
 
     # Ensure row_key is present as tie-breaker
-    if row_key and row_key in known_columns:
-        if not any(c.lower() == row_key.lower() for c, _ in parsed):
-            parsed.append((row_key, "desc" if default_order and default_order[0][1].lower() == "desc" else "asc"))
-    elif row_key and row_key not in known_columns:
-        pass
+    if row_key:
+        canonical_row_key = canonical_map.get(row_key.lower())
+        if canonical_row_key and not any(c.lower() == canonical_row_key.lower() for c, _ in parsed):
+            tie_dir = "desc" if default_order and default_order[0][1].lower() == "desc" else "asc"
+            parsed.append((canonical_row_key, tie_dir))
 
     return parsed
 
@@ -190,7 +196,11 @@ def finish_page(
     next_cursor = None
     if has_more and items:
         last_item = items[-1]
-        last_values = [last_item.get(col) for col, _ in sort]
+        lower_item = {k.lower(): v for k, v in last_item.items()}
+        last_values = [
+            last_item[col] if col in last_item else lower_item.get(col.lower())
+            for col, _ in sort
+        ]
         cursor_data = {
             "v": 1,
             "m": "keyset",

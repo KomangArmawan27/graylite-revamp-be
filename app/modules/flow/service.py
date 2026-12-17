@@ -1,16 +1,29 @@
+import logging
 from typing import Any
 
 from fastapi import Request
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.errors import AppError, Forbidden, NotImplementedYet, RoleNotAllowed, WritesDisabled
+from app.core.errors import (
+    AppError,
+    Forbidden,
+    InternalError,
+    InvalidState,
+    NotImplementedYet,
+    RoleNotAllowed,
+    TransitionNotAllowed,
+    WritesDisabled,
+    map_db_error,
+)
 from app.modules.flow.repository import FlowRepository
 from app.modules.flow.schemas import (
     CurrentState,
     FlowResponse,
     HistoryItem,
     StateItem,
+    TransitionOption,
     clean_update_user,
     parse_flow_state,
 )
@@ -18,13 +31,36 @@ from app.modules.form.router import get_form_record
 from app.modules.meta.service import MetaService
 from app.shared.roles import allowed
 
+logger = logging.getLogger("erp-api")
 meta_service = MetaService()
 flow_repo = FlowRepository()
 
 
-def allowed_transitions(doctype_id: int, from_seq: int, user_roles: list[str]) -> list[int]:
-    # F1 unknown: return empty list until allowed transitions table (e.g. Flow.Security) is known
-    return []
+def allowed_transitions(
+    db: Session,
+    doctype_id: int,
+    from_seq: int,
+    user_roles: list[str],
+) -> list[dict[str, Any]]:
+    """Return allowed [System].[Flow.Logic] edges from `from_seq` matching `user_roles`."""
+    edges = flow_repo.get_flow_logic(db, doctype_id)
+    result: list[dict[str, Any]] = []
+    seen_targets: set[int] = set()
+    for edge in edges:
+        prev_seq = edge.get("prev_seq")
+        next_seq = edge.get("next_seq")
+        if prev_seq is None or next_seq is None:
+            continue
+        if int(prev_seq) != int(from_seq) or int(next_seq) == int(from_seq):
+            continue
+        if not allowed(edge.get("seq_privilege"), user_roles):
+            continue
+        target = int(next_seq)
+        if target in seen_targets:
+            continue
+        seen_targets.add(target)
+        result.append(edge)
+    return result
 
 
 class FlowService:
@@ -35,7 +71,7 @@ class FlowService:
         # If D11 = A: use state_readwrite of current state.
         d11_mode = getattr(settings, "D11_MODE", "B").upper()
 
-        can_edit = (seq == settings.EDIT_LOCK_VALUE)
+        can_edit = seq == settings.EDIT_LOCK_VALUE
 
         state_allows_edit = True
         matching_state = next((s for s in states if s.get("docflow_seq") == seq), None)
@@ -55,6 +91,45 @@ class FlowService:
 
         return can_edit, state_allows_edit
 
+    def _build_transition_options(
+        self,
+        db: Session,
+        doctype_id: int,
+        current_seq: int,
+        user_roles: list[str],
+        states_data: list[dict[str, Any]],
+    ) -> list[TransitionOption]:
+        state_labels: dict[int, tuple[str, str | None]] = {}
+        for st in states_data:
+            seq = st.get("docflow_seq")
+            if seq is not None:
+                state_labels[int(seq)] = parse_flow_state(st.get("flow_state"))
+
+        valid_seqs = set(state_labels.keys())
+        edges = allowed_transitions(db, doctype_id, current_seq, user_roles)
+        options: list[TransitionOption] = []
+        for edge in edges:
+            target_seq = int(edge["next_seq"])
+            if valid_seqs and target_seq not in valid_seqs:
+                continue
+            label, color = parse_flow_state(edge.get("logic_desc"))
+            if not label:
+                fallback_label, fallback_color = state_labels.get(target_seq, (f"State {target_seq}", None))
+                label = fallback_label
+                if color is None:
+                    color = fallback_color
+            target_can_edit, _ = self.effective_edit_allowed(doctype_id, target_seq, user_roles, states_data)
+            options.append(
+                TransitionOption(
+                    to=target_seq,
+                    label=label,
+                    color=color,
+                    confirm=None,
+                    locks_document=not target_can_edit,
+                )
+            )
+        return options
+
     def get_flow_detail(
         self, db: Session, hdr_id: int, record_id: Any, user: dict[str, Any]
     ) -> FlowResponse:
@@ -62,9 +137,8 @@ class FlowService:
         meta = meta_service.get_form_meta(db, hdr_id, user_roles, user=user)
         header = meta_service.get_screen(db, hdr_id)
 
-        # Check form visible roles
-        doc_header = header.get("doc_header")
-        if doc_header and not allowed(doc_header, user_roles):
+        # Check form visible roles (on DETAIL screens, hdr_level holds roles; doc_header is the document prefix e.g. "SO")
+        if not allowed(header.get("hdr_level"), user_roles):
             raise Forbidden("Access denied (form visible roles)")
 
         base_table = header.get("hdr_basetable") or header.get("hdr_expr")
@@ -85,7 +159,7 @@ class FlowService:
         for st in states_data:
             seq = st.get("docflow_seq", 0)
             vis = st.get("state_visible")
-            is_current = (seq == current_seq)
+            is_current = seq == current_seq
 
             vis_allowed = True
             if vis is not None and str(vis).strip():
@@ -102,11 +176,9 @@ class FlowService:
             if (vis_allowed or is_current) and not any(s.seq == seq for s in filtered_states):
                 filtered_states.append(state_item)
 
-        # Sort filtered states by state_idx
         filtered_states.sort(key=lambda x: x.idx)
 
         if not current_state_item:
-            # Fallback current state if not found in Flow.State table
             current_state_item = StateItem(seq=current_seq, label=f"State {current_seq}", color=None, idx=0)
 
         can_edit, state_allows_edit = self.effective_edit_allowed(doctype_id, current_seq, user_roles, states_data)
@@ -118,6 +190,8 @@ class FlowService:
             can_edit=can_edit,
             state_allows_edit=state_allows_edit,
         )
+
+        transition_options = self._build_transition_options(db, doctype_id, current_seq, user_roles, states_data)
 
         history_rows = flow_repo.get_flow_history(db, doctype_id, record_id)
         history_items = []
@@ -147,8 +221,8 @@ class FlowService:
             doc_id=record_id,
             current=current_res,
             states=filtered_states,
-            transitions_known=False,
-            transitions=[],
+            transitions_known=True,
+            transitions=transition_options,
             history=history_items,
         )
 
@@ -172,18 +246,8 @@ class FlowService:
         meta = meta_service.get_form_meta(db, hdr_id, user_roles, user=user)
         header = meta_service.get_screen(db, hdr_id)
 
-        doc_header = header.get("doc_header")
-        if doc_header and not allowed(doc_header, user_roles):
+        if not allowed(header.get("hdr_level"), user_roles):
             raise RoleNotAllowed("Role not allowed for this form")
-
-        # Check allowed transitions (F1)
-        allowed_list = allowed_transitions(meta.get("doctypeId", 0), from_seq, user_roles)
-        # If transitionsKnown is false / not configured, F1 defaults to 501 or transition not allowed
-        if not getattr(settings, "TRANSITIONS_KNOWN", False):
-            raise NotImplementedYet("Transitions are disabled")
-
-        if to_seq not in allowed_list:
-            raise AppError(status_code=403, code="transition_not_allowed", message="Transition not allowed")
 
         base_table = header.get("hdr_basetable") or header.get("hdr_expr")
         if not base_table:
@@ -191,7 +255,22 @@ class FlowService:
 
         pk_field = meta.get("idField", "id")
 
-        # Prepare update_user and update_ws
+        if from_seq == to_seq:
+            raise InvalidState("Target state must differ from current state")
+
+        doc_info = flow_repo.get_document_flow_record(db, base_table, pk_field, record_id)
+        doctype_id = doc_info["doctype_id"]
+        states_data = flow_repo.get_flow_states(db, doctype_id)
+        valid_seqs = {int(s["docflow_seq"]) for s in states_data if s.get("docflow_seq") is not None}
+
+        if valid_seqs and (from_seq not in valid_seqs or to_seq not in valid_seqs):
+            raise InvalidState(f"State {to_seq} is not a valid state for document type {doctype_id}")
+
+        allowed_edges = allowed_transitions(db, doctype_id, from_seq, user_roles)
+        allowed_targets = {int(e["next_seq"]) for e in allowed_edges}
+        if to_seq not in allowed_targets:
+            raise TransitionNotAllowed(f"Transition {from_seq} -> {to_seq} is not allowed")
+
         user_name = user.get("login") or user.get("name") or "System"
         roles_joined = ",".join(user_roles)
         update_user = f"{user_name}  :: {roles_joined}"  # two spaces before ::
@@ -204,12 +283,24 @@ class FlowService:
             update_ws = client_host
 
         user_id = user.get("id", 1)
+        request_id = getattr(request.state, "request_id", "unknown")
 
-        res = flow_repo.execute_transition(
-            db, base_table, pk_field, record_id, from_seq, to_seq, user_id, update_user, update_ws
-        )
-
-        db.commit()
+        try:
+            res = flow_repo.execute_transition(
+                db, base_table, pk_field, record_id, from_seq, to_seq, user_id, update_user, update_ws
+            )
+            db.commit()
+        except AppError:
+            db.rollback()
+            raise
+        except DBAPIError as exc:
+            db.rollback()
+            logger.error(f"req_id={request_id} flow transition hdrId={hdr_id} recordId={record_id} DB error: {exc}")
+            raise map_db_error(exc)
+        except Exception:
+            db.rollback()
+            logger.exception(f"req_id={request_id} flow transition hdrId={hdr_id} recordId={record_id} unexpected error")
+            raise InternalError("An unexpected error occurred")
 
         if res["is_pending"]:
             return {"flowId": res["flow_id"], "status": "pending"}

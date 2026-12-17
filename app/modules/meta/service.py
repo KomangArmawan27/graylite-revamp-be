@@ -1,25 +1,38 @@
 import hashlib
 import json
-import time
 import logging
+import re
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from typing import Any
+
 from sqlalchemy.orm import Session
-from app.modules.meta.repository import MetaRepository
-from app.shared.types import normalize_type, clean_caption, serialize_row
-from app.shared.roles import allowed
-from app.shared.expr.evaluator import evaluate_expression
+
+from app.core.cache import TTLCache
 from app.core.config import settings
+from app.core.errors import ValidationFailed
+from app.modules.meta.repository import MetaRepository, clear_meta_repo_caches
+from app.shared.catalog import get_table_catalog
+from app.shared.expr.evaluator import evaluate_expression
+from app.shared.roles import allowed
+from app.shared.types import clean_caption, normalize_type
+
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 logger = logging.getLogger("erp-api")
 repo = MetaRepository()
 
-_screen_cache: Dict[str, tuple[float, List[Dict[str, Any]]]] = {}
-_single_screen_cache: Dict[int, tuple[float, Dict[str, Any]]] = {}
+_screen_cache: TTLCache[list[dict[str, Any]]] = TTLCache(
+    "meta.screens_all", lambda: settings.CONFIG_CACHE_TTL_SEC, maxsize=4
+)
+_single_screen_cache: TTLCache[dict[str, Any]] = TTLCache(
+    "meta.screen_single", lambda: settings.CONFIG_CACHE_TTL_SEC, maxsize=512
+)
+
 
 def clear_meta_cache():
     _screen_cache.clear()
     _single_screen_cache.clear()
+    clear_meta_repo_caches()
 
 def _compute_schema_version(header: dict, children: list) -> str:
     canonical = {
@@ -29,7 +42,7 @@ def _compute_schema_version(header: dict, children: list) -> str:
     raw = json.dumps(canonical, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha1(raw).hexdigest()[:8]
 
-def compute_browser_layout(columns: List[Dict[str, Any]]) -> Dict[str, Any]:
+def compute_browser_layout(columns: list[dict[str, Any]]) -> dict[str, Any]:
     visible = [c for c in columns if not c.get("col_hide", False)]
     
     title = None
@@ -98,40 +111,24 @@ class MetaService:
         self.repo = repo
 
     def get_screen(self, db: Session, hdr_id: int) -> dict[str, Any]:
-        now = time.time()
-        if hdr_id in _single_screen_cache:
-            cached_time, screen = _single_screen_cache[hdr_id]
-            if now - cached_time < settings.CONFIG_CACHE_TTL_SEC:
-                return screen
+        def _load() -> dict[str, Any]:
+            screen = repo.get_screen_by_id(db, hdr_id)
+            if not screen:
+                from app.core.errors import AppError
 
-        screen = repo.get_screen_by_id(db, hdr_id)
-        if not screen:
-            from app.core.errors import AppError
-            raise AppError(status_code=404, code="not_found", message=f"Screen not found: {hdr_id}")
+                raise AppError(status_code=404, code="not_found", message=f"Screen not found: {hdr_id}")
+            return screen
 
-        _single_screen_cache[hdr_id] = (now, screen)
-        return screen
+        return _single_screen_cache.get_or_load(hdr_id, _load)
 
     def list_screens(self, db: Session, types: list[str] | None = None) -> list[dict[str, Any]]:
-        now = time.time()
-        cache_key = "all"
-        if cache_key in _screen_cache:
-            cached_time, screens = _screen_cache[cache_key]
-            if now - cached_time < settings.CONFIG_CACHE_TTL_SEC:
-                res = screens
-            else:
-                res = repo.list_screens(db)
-                _screen_cache[cache_key] = (now, res)
-        else:
-            res = repo.list_screens(db)
-            _screen_cache[cache_key] = (now, res)
-
+        res = _screen_cache.get_or_load("all", lambda: repo.list_screens(db))
         if types:
             types_upper = {t.upper() for t in types}
-            res = [s for s in res if (s.get("hdr_type") or "").upper() in types_upper]
+            return [s for s in res if (s.get("hdr_type") or "").upper() in types_upper]
         return res
 
-    def resolve_hdr_id(self, db: Session, code: Optional[str]) -> Optional[int]:
+    def resolve_hdr_id(self, db: Session, code: str | None) -> int | None:
         if not code:
             return None
         screens = self.list_screens(db)
@@ -164,17 +161,24 @@ class MetaService:
                 logger.warning(f"Unknown screen code in menu resolution: {c_trim}")
         return result
 
-    def can_add(self, db: Session, hdr_id: int, user_roles: list[str]) -> bool:
+    def check_can_add(self, db: Session, hdr_id: int, user_roles: list[str]) -> tuple[bool, str | None]:
         header = self.get_screen(db, hdr_id)
         hdr_type = (header.get("hdr_type") or "").upper()
         form_code = (header.get("hdr_code") or "").strip().lower()
         if not form_code:
-            return False
+            return False, "role_not_allowed"
 
         if hdr_type == "BROWSER":
-            return allowed(header.get("doc_header"), user_roles) and bool(header.get("dtl_code"))
+            if not header.get("dtl_code"):
+                return False, "no_referencing_browser"
+            if allowed(header.get("doc_header"), user_roles):
+                return True, None
+            return False, "role_not_allowed"
 
         if hdr_type == "DETAIL":
+            if not allowed(header.get("hdr_level"), user_roles):
+                return False, "role_not_allowed"
+
             browsers = self.list_screens(db, types=["BROWSER"])
             pointing_browsers = [
                 b for b in browsers
@@ -183,20 +187,30 @@ class MetaService:
 
             if not pointing_browsers:
                 logger.warning(f"No browser points to form hdrId={hdr_id} (code={form_code}). Denying create/delete (fail closed).")
-                return False
+                return False, "no_referencing_browser"
 
             for b in pointing_browsers:
-                if allowed(b.get("doc_header"), user_roles):
-                    return True
+                if allowed(b.get("hdr_level"), user_roles) and allowed(b.get("doc_header"), user_roles):
+                    return True, None
 
-            return False
+            return False, "role_not_allowed"
 
-        return False
+        return False, "role_not_allowed"
+
+    def can_add(self, db: Session, hdr_id: int, user_roles: list[str]) -> bool:
+        ok, _ = self.check_can_add(db, hdr_id, user_roles)
+        return ok
 
     def can_remove(self, db: Session, hdr_id: int, user_roles: list[str]) -> bool:
         return self.can_add(db, hdr_id, user_roles)
 
-    def get_browser_meta(self, db: Session, hdr_id: int, user_roles: list[str]) -> dict[str, Any]:
+    def get_browser_meta(
+        self,
+        db: Session,
+        hdr_id: int,
+        user_roles: list[str],
+        user: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         header = self.get_screen(db, hdr_id)
         if (header.get("hdr_type") or "").upper() != "BROWSER":
             from app.core.errors import AppError
@@ -235,9 +249,9 @@ class MetaService:
             })
 
         context = {
-            "_USERID": 1,
-            "_USERLOGIN": "system",
-            "_CCID": 1,
+            "_USERID": user.get("id") if user else 1,
+            "_USERLOGIN": user.get("login") if user else "system",
+            "_CCID": user.get("ccId") if user else 1,
             "_USERLEVEL": ",".join(user_roles),
         }
 
@@ -250,9 +264,13 @@ class MetaService:
                 default_expr = None
                 if raw_default:
                     try:
-                        val = evaluate_expression(str(raw_default).strip(), context)
+                        val = evaluate_expression(str(raw_default).strip(), context, raise_on_error=True)
                         if isinstance(val, (date, datetime)):
-                            evaluated_default = val.isoformat()[:10] if normalize_type(v.get("var_uitype"), v.get("var_datatype")) == "date" else val.isoformat()
+                            evaluated_default = (
+                                val.isoformat()[:10]
+                                if normalize_type(v.get("var_uitype"), v.get("var_datatype")) == "date"
+                                else val.isoformat()
+                            )
                         else:
                             evaluated_default = val
                     except Exception:
@@ -307,7 +325,7 @@ class MetaService:
             "commands": allowed_commands,
         }
 
-    def build_grid_meta(self, db: Session, hdr_id: int, user_roles: list[str], form_grid_field: Optional[Dict[str, Any]] = None) -> dict[str, Any]:
+    def build_grid_meta(self, db: Session, hdr_id: int, user_roles: list[str], form_grid_field: dict[str, Any] | None = None) -> dict[str, Any]:
         header = self.get_screen(db, hdr_id)
         if (header.get("hdr_type") or "").upper() != "GRID":
             from app.core.errors import AppError
@@ -447,11 +465,15 @@ class MetaService:
         record_id: Any = None,
     ) -> dict:
         details = repo.get_form_details(db, hdr_id)
-        field_defs = {d.get("col_name"): d for d in details if d.get("col_name")}
-        
+        field_defs_lower: dict[str, tuple[str, dict[str, Any]]] = {}
+        for d in details:
+            col_name = d.get("col_name")
+            if col_name:
+                field_defs_lower[col_name.lower()] = (col_name, d)
+
         id_field = "id"
         for d in details:
-            if d.get("col_PK") == 1:
+            if d.get("col_PK") == 1 and d.get("col_name"):
                 id_field = d.get("col_name")
 
         context = {
@@ -461,34 +483,76 @@ class MetaService:
             "_USERLEVEL": ",".join(user.get("roles", [])),
         }
 
-        processed = {}
+        catalog_map: dict[str, str] = {}
+        if not field_defs_lower:
+            try:
+                header_screen = self.get_screen(db, hdr_id)
+                base_table = header_screen.get("hdr_basetable")
+                if base_table:
+                    catalog_cols = get_table_catalog(db, base_table)
+                    catalog_map = {c["name"].lower(): c["name"] for c in catalog_cols if c.get("name")}
+            except Exception:  # noqa: BLE001
+                catalog_map = {}
+
+        processed: dict[str, Any] = {}
+        unknown_details: list[dict[str, Any]] = []
+
         for k, v in list(header_data.items()):
-            if not is_create and k.lower() == id_field.lower():
+            k_lower = str(k).lower()
+            if not is_create and k_lower == id_field.lower():
                 continue
-            
-            f_def = field_defs.get(k)
-            if f_def:
+
+            if field_defs_lower:
+                entry = field_defs_lower.get(k_lower)
+                if not entry:
+                    unknown_details.append({
+                        "field": str(k),
+                        "code": "unknown_field",
+                        "problem": f"Unknown field '{k}'",
+                    })
+                    continue
+
+                canonical_name, f_def = entry
                 is_readonly = bool(f_def.get("col_readonly"))
                 uitype = (f_def.get("col_uitype") or "").strip().lower()
-                is_formula = (uitype == "formula")
+                is_formula = uitype == "formula"
                 is_update = bool(f_def.get("col_update"))
-                
+
                 if (is_readonly and not is_formula) or not is_update:
-                    logger.debug(f"Dropped client-supplied non-updatable or readonly field {k} for form {hdr_id}")
+                    logger.debug(f"Dropped client-supplied non-updatable or readonly field {canonical_name} for form {hdr_id}")
                     continue
+
+                processed[canonical_name] = v
+            elif catalog_map:
+                canonical_name = catalog_map.get(k_lower)
+                if not canonical_name:
+                    unknown_details.append({
+                        "field": str(k),
+                        "code": "unknown_field",
+                        "problem": f"Unknown field '{k}'",
+                    })
+                    continue
+                processed[canonical_name] = v
             else:
-                if field_defs:
+                if not isinstance(k, str) or not _SAFE_IDENT_RE.match(k):
+                    unknown_details.append({
+                        "field": str(k),
+                        "code": "unknown_field",
+                        "problem": f"Invalid field name '{k}'",
+                    })
                     continue
-            
-            processed[k] = v
+                processed[k] = v
+
+        if unknown_details:
+            raise ValidationFailed("Unknown field(s) in payload", unknown_details)
 
         if is_create:
-            for col_name, f_def in field_defs.items():
+            for col_name, f_def in field_defs_lower.values():
                 if col_name not in processed and bool(f_def.get("col_update")):
                     is_readonly = bool(f_def.get("col_readonly"))
                     uitype = (f_def.get("col_uitype") or "").strip().lower()
-                    is_formula = (uitype == "formula")
-                    
+                    is_formula = uitype == "formula"
+
                     if not is_readonly or is_formula:
                         default_expr = f_def.get("col_defaultvalue")
                         if default_expr:
@@ -496,12 +560,12 @@ class MetaService:
                                 val = evaluate_expression(str(default_expr).strip(), context)
                                 if val is not None:
                                     processed[col_name] = val
-                            except Exception:
+                            except Exception:  # noqa: BLE001
                                 pass
 
         return processed
 
-    def get_form_meta(self, db: Session, hdr_id: int, user_roles: list[str], user: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    def get_form_meta(self, db: Session, hdr_id: int, user_roles: list[str], user: dict[str, Any] | None = None) -> dict[str, Any]:
         header = self.get_screen(db, hdr_id)
         if (header.get("hdr_type") or "").upper() != "DETAIL":
             from app.core.errors import AppError
@@ -547,7 +611,7 @@ class MetaService:
             col_name = d.get("col_name") or ""
             datatype = d.get("col_datatype")
             scale = int(d.get("col_scale") or 0)
-            is_id_field = col_name and col_name.lower() == id_field.lower()
+            is_id_field = bool(col_name and col_name.lower() == id_field.lower())
 
             field_meta = {
                 "name": col_name,
@@ -597,16 +661,17 @@ class MetaService:
                     "order": cmd.get("cmd_order"),
                 })
 
+        field_defs_lower = {k.lower(): v for k, v in field_defs.items()}
         form_variables = []
         for v in variables:
             v_name = v.get("var_name")
             expr = (v.get("var_controlexpr") or "").strip()
-            
-            if expr.lower() in field_defs:
+
+            if expr.lower() in field_defs_lower:
                 form_variables.append({
                     "name": v_name,
                     "kind": "field",
-                    "from": field_defs[expr.lower()].get("col_name") or expr
+                    "from": field_defs_lower[expr.lower()].get("col_name") or expr
                 })
                 continue
             

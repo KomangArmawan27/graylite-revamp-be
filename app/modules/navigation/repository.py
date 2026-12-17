@@ -1,39 +1,40 @@
 import logging
-import time
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.cache import TTLCache
 from app.core.config import settings
 from app.core.errors import AppError
+from app.core.timing import timed_query
 
 logger = logging.getLogger("erp-api")
 
-_control_objects_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+_control_objects_cache: TTLCache[list[dict[str, Any]]] = TTLCache(
+    "navigation.control_objects", lambda: settings.CONFIG_CACHE_TTL_SEC, maxsize=4
+)
+
 
 def clear_navigation_cache():
-    global _control_objects_cache
-    _control_objects_cache = (0.0, [])
+    _control_objects_cache.clear()
+
 
 class NavigationRepository:
     def get_control_objects(self, db: Session) -> list[dict[str, Any]]:
-        global _control_objects_cache
-        now = time.time()
-        cached_time, rows = _control_objects_cache
-        if rows and (now - cached_time < settings.CONFIG_CACHE_TTL_SEC):
-            return rows
+        def _load() -> list[dict[str, Any]]:
+            sql = """
+            SELECT object_id, object_parent, object_caption, object_command,
+                   object_display, object_visible, object_strid, object_icon, object_shortcut
+            FROM [System].[Control.Objects]
+            """
+            try:
+                with timed_query("navigation.control_objects", "all", sql) as qm:
+                    res = db.execute(text(sql)).mappings().all()
+                    qm["rows"] = len(res)
+                return [dict(r) for r in res]
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"Failed to read [System].[Control.Objects]: {exc}")
+                raise AppError(status_code=500, code="config_error", message="Failed to read control objects table")
 
-        sql = """
-        SELECT object_id, object_parent, object_caption, object_command,
-               object_display, object_visible, object_strid, object_icon, object_shortcut
-        FROM [System].[Control.Objects]
-        """
-        try:
-            res = db.execute(text(sql)).mappings().all()
-            rows = [dict(r) for r in res]
-            _control_objects_cache = (now, rows)
-            return rows
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"Failed to read [System].[Control.Objects]: {e}")
-            raise AppError(status_code=500, code="config_error", message="Failed to read control objects table")
+        return _control_objects_cache.get_or_load("all", _load)

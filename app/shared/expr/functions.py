@@ -1,62 +1,55 @@
 import math
 from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
+
+ERP_TIMEZONE = ZoneInfo("Asia/Jakarta")
+
+
+def _today_in_tz() -> date:
+    return datetime.now(ERP_TIMEZONE).date()
+
+
+def _coerce_date(d: Any) -> date:
+    if isinstance(d, str):
+        return date.fromisoformat(d[:10])
+    if isinstance(d, datetime):
+        return d.date()
+    if isinstance(d, date):
+        return d
+    return _today_in_tz()
 
 
 def TODAY() -> date:
-    return date.today()
+    return _today_in_tz()
+
 
 def DATEADD(n: int, d: Any) -> date:
-    if isinstance(d, str):
-        d = date.fromisoformat(d[:10])
-    elif isinstance(d, datetime):
-        d = d.date()
-    elif not isinstance(d, date):
-        d = date.today()
-    return d + timedelta(days=int(n))
+    return _coerce_date(d) + timedelta(days=int(n))
+
 
 def FDOM(d: Any) -> date:
-    if isinstance(d, str):
-        d = date.fromisoformat(d[:10])
-    elif isinstance(d, datetime):
-        d = d.date()
-    elif not isinstance(d, date):
-        d = date.today()
-    return date(d.year, d.month, 1)
+    dt = _coerce_date(d)
+    return date(dt.year, dt.month, 1)
+
 
 def EDOM(d: Any) -> date:
-    if isinstance(d, str):
-        d = date.fromisoformat(d[:10])
-    elif isinstance(d, datetime):
-        d = d.date()
-    elif not isinstance(d, date):
-        d = date.today()
-    if d.month == 12:
-        next_month = date(d.year + 1, 1, 1)
-    else:
-        next_month = date(d.year, d.month + 1, 1)
+    dt = _coerce_date(d)
+    next_month = date(dt.year + 1, 1, 1) if dt.month == 12 else date(dt.year, dt.month + 1, 1)
     return next_month - timedelta(days=1)
 
+
 def NOW() -> datetime:
-    return datetime.now()
+    return datetime.now(ERP_TIMEZONE).replace(tzinfo=None)
+
 
 def YEAR(d: Any) -> int:
-    if isinstance(d, str):
-        d = date.fromisoformat(d[:10])
-    elif isinstance(d, datetime):
-        d = d.date()
-    elif not isinstance(d, date):
-        d = date.today()
-    return d.year
+    return _coerce_date(d).year
+
 
 def MONTH(d: Any) -> int:
-    if isinstance(d, str):
-        d = date.fromisoformat(d[:10])
-    elif isinstance(d, datetime):
-        d = d.date()
-    elif not isinstance(d, date):
-        d = date.today()
-    return d.month
+    return _coerce_date(d).month
+
 
 def ISNA(x: Any, d: Any) -> Any:
     if x is None:
@@ -66,6 +59,7 @@ def ISNA(x: Any, d: Any) -> Any:
     if isinstance(x, str) and not x.strip():
         return d
     return x
+
 
 MATH_FUNCS = {
     "round": round,

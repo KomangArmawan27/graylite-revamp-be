@@ -19,7 +19,7 @@ def refresh_token(req: RefreshRequest, db: Session = Depends(get_db)):
 
 @router.post("/logout")
 def logout(user: dict = Depends(get_current_user)):
-    return {"ok": True}
+    return service.logout(user)
 
 @router.get("/me")
 def get_me(user: dict = Depends(get_current_user)):
